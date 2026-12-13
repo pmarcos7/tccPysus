@@ -171,9 +171,9 @@ with aba_modelos:
     )
     st.info(
         "Todas as métricas vêm da última execução de `analise_permanencia_rmc.py` e usam "
-        "internações até 2024 para treino e 2025 para teste. Os modelos podem usar conjuntos "
-        "diferentes de variáveis; portanto, a tabela compara as versões completas dos modelos, "
-        "não apenas os algoritmos isoladamente."
+        "internações até 2024 para treino e 2025 para teste. A tabela inclui o baseline global, "
+        "o baseline pela média do subgrupo, os modelos sem/ com município e as variantes HistGradientBoosting "
+        "padrão, Poisson e com gravidade clínica explicativa, quando disponível."
     )
     grafico_metricas = metricas.melt(
         id_vars="modelo", value_vars=["MAE_dias", "RMSE_dias"],
@@ -240,11 +240,12 @@ with aba_modelos:
         )
 
 with aba_simulador:
-    st.subheader("Simulador de permanência para novos pacientes (2026)")
+    st.subheader("Simulador de permanência e demanda hospitalar (2026)")
     st.markdown(
-        "Estimativa do tempo de internação a partir de variáveis conhecidas **na admissão**. "
-        "O modelo é treinado com todo o histórico de 2022–2025 e não usa a passagem pela UTI."
+        "Estimativa do tempo de internação e da demanda regional por **faixa etária** a partir "
+        "de variáveis conhecidas **na admissão** (modelo treinado em 2022–2025, sem variável de UTI)."
     )
+
     col_a, col_b = st.columns(2)
     with col_a:
         idade = st.number_input("Idade do paciente", min_value=0, max_value=120, value=60)
@@ -277,22 +278,118 @@ with aba_simulador:
     try:
         modelo_previsao = carregar_modelo_previsao()
         dias_previstos = float(prever_demanda_2026(paciente, modelo=modelo_previsao)[0])
-        st.metric(
-            "Permanência estimada",
+
+        # Busca mediana e P90 históricos do subgrupo em metricas_por_grupo_2025.csv
+        mediana_ref, p90_ref = None, None
+        if not metricas_por_grupo.empty:
+            ref_grupo = metricas_por_grupo[
+                (metricas_por_grupo["SUBCATEGORIA_CID"].astype(str) == subcategoria)
+                & (metricas_por_grupo["FAIXA_ETARIA"].astype(str) == faixa_etaria)
+                & (metricas_por_grupo["TIPO_ATENDIMENTO"].astype(str) == tipo_atendimento)
+            ]
+            if not ref_grupo.empty:
+                mediana_ref = pd.to_numeric(ref_grupo["mediana_observada"].iloc[0], errors="coerce")
+                p90_ref = pd.to_numeric(ref_grupo["p90_observado"].iloc[0], errors="coerce")
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric(
+            f"Permanência média estimada ({faixa_etaria})",
             f"{dias_previstos:.1f} dias",
-            help=f"Faixa etária classificada automaticamente: {faixa_etaria}.",
+            help="Saída direta da função prever_demanda_2026().",
+        )
+        m2.metric(
+            "Mediana histórica do perfil",
+            f"{mediana_ref:.1f} dias" if pd.notna(mediana_ref) else "—",
+            help="50% dos pacientes deste perfil recebem alta até este prazo (teste 2025).",
+        )
+        m3.metric(
+            "P90 histórico (cauda longa)",
+            f"{p90_ref:.1f} dias" if pd.notna(p90_ref) else "—",
+            help="10% das internações mais graves ultrapassam este valor.",
         )
         st.caption(
-            "Estimativa média para o perfil informado. Como o modelo usa apenas variáveis "
-            "demográficas e sazonais (sem gravidade clínica), trata-se de uma referência de "
-            "planejamento, não de uma previsão individual precisa."
+            "Como os dados da admissão não contêm gravidade clínica (UTI), o modelo estima a média "
+            "esperada do perfil, enquanto a mediana e o P90 mostram a dispersão real observada."
         )
+
+        st.divider()
+        st.subheader("Projeção genérica de demanda regional por faixa etária (2026)")
+        st.markdown(
+            "Combina o **volume mensal médio observado na RMC** (2022–2025) na estação selecionada "
+            "com a **permanência prevista pelo modelo** para cada grupo etário, estimando a ocupação "
+            "em **leitos-dia/mês** para o diagnóstico e caráter escolhidos."
+        )
+
+        idades_representativas = {
+            "Crianca": 4,
+            "Adolescente": 15,
+            "Adulto": 40,
+            "Idoso": 72,
+        }
+        meses_estacao = [6, 7, 8, 9] if estacao == "Inverno" else [1, 2, 3, 4, 5, 10, 11, 12]
+
+        # Calcula volume médio mensal histórico por faixa etária se gold_resp_eda estiver disponível
+        volume_mensal_faixa = {}
+        if not deslocamentos.empty:
+            base_vol = deslocamentos[
+                deslocamentos["NOME_MUNIC_ATENDIMENTO"]
+                .map(normalizar_nome)
+                .isin(MUNICIPIOS_RMC_NORMALIZADOS)
+                & (deslocamentos["SUBCATEGORIA_CID"].astype(str) == subcategoria)
+                & (deslocamentos["TIPO_ATENDIMENTO"].astype(str) == tipo_atendimento)
+            ].copy()
+            if "MES_CMPT" in base_vol.columns:
+                base_vol = base_vol[pd.to_numeric(base_vol["MES_CMPT"], errors="coerce").isin(meses_estacao)]
+                n_meses = len(meses_estacao) * base_vol["ANO_CMPT"].nunique()
+            else:
+                # Proporção histórica: inverno concentra ~45% do volume anual em 4 meses
+                fator_sazonal = 0.45 / 4 if estacao == "Inverno" else 0.55 / 8
+                n_meses = base_vol["ANO_CMPT"].nunique() / fator_sazonal if base_vol["ANO_CMPT"].nunique() else 1
+
+            if n_meses > 0 and not base_vol.empty:
+                contagens = base_vol.groupby("FAIXA_ETARIA").size()
+                for fx, qtd in contagens.items():
+                    volume_mensal_faixa[str(fx)] = qtd / n_meses
+
+        linhas_projecao = []
+        for fx_nome, idade_ref in idades_representativas.items():
+            entrada_fx = {
+                "IDADE": idade_ref,
+                "FAIXA_ETARIA": fx_nome,
+                "ESTACAO": estacao,
+                "SUBCATEGORIA_CID": subcategoria,
+                "TIPO_ATENDIMENTO": tipo_atendimento,
+            }
+            perm_est = float(prever_demanda_2026(entrada_fx, modelo=modelo_previsao)[0])
+            vol_mes = volume_mensal_faixa.get(fx_nome, 0.0)
+            leitos_dia = vol_mes * perm_est
+            linhas_projecao.append(
+                {
+                    "Faixa etária": fx_nome,
+                    "Idade de referência": idade_ref,
+                    "Permanência prevista (dias)": round(perm_est, 2),
+                    "Internações médias/mês (RMC)": round(vol_mes, 1),
+                    "Demanda estimada (leitos-dia/mês)": round(leitos_dia, 1),
+                }
+            )
+
+        df_projecao = pd.DataFrame(linhas_projecao)
+        fig_proj = px.bar(
+            df_projecao,
+            x="Faixa etária",
+            y="Demanda estimada (leitos-dia/mês)" if df_projecao["Internações médias/mês (RMC)"].sum() > 0 else "Permanência prevista (dias)",
+            color="Faixa etária",
+            text_auto=".1f",
+            title=f"Projeção por faixa etária — {subcategoria} ({tipo_atendimento} | {estacao})",
+        )
+        st.plotly_chart(fig_proj, use_container_width=True)
+        st.dataframe(df_projecao, hide_index=True, use_container_width=True)
+
     except FileNotFoundError:
         st.warning(
             "Base de modelagem não encontrada. Rode o pipeline (main.py --step pipeline) "
             "para gerar gold_resp_ml.parquet antes de usar o simulador."
         )
-
 with aba_hospitais:
     st.subheader("Comparação por estabelecimento")
     st.caption(
@@ -665,8 +762,10 @@ with aba_previsao_grupos:
             "internacoes", "mae_baseline", "mae_sem_municipio",
             "mae_com_municipio", "ganho_mae_sem_municipio",
             "ganho_mae_com_municipio", "mae_hgbr", "ganho_mae_hgbr",
+            "mae_subgrupo", "mae_hgbr_poisson", "ganho_hgbr_sobre_subgrupo",
         ]:
-            grupos[coluna] = pd.to_numeric(grupos[coluna], errors="coerce")
+            if coluna in grupos.columns:
+                grupos[coluna] = pd.to_numeric(grupos[coluna], errors="coerce")
         filtros_grupo = st.columns(3)
         categorias_grupo = sorted(grupos["SUBCATEGORIA_CID"].dropna().astype(str).unique())
         faixas_grupo = sorted(grupos["FAIXA_ETARIA"].dropna().astype(str).unique())
@@ -699,17 +798,19 @@ with aba_previsao_grupos:
                     "TIPO_ATENDIMENTO", "internacoes",
                 ],
                 value_vars=[
-                    "mae_baseline", "mae_sem_municipio", "mae_com_municipio",
-                    "mae_hgbr",
+                    "mae_baseline", "mae_subgrupo", "mae_sem_municipio",
+                    "mae_com_municipio", "mae_hgbr", "mae_hgbr_poisson",
                 ],
                 var_name="Modelo",
                 value_name="MAE (dias)",
             )
             nomes_modelos = {
-                "mae_baseline": "Média de referência",
+                "mae_baseline": "Média global",
+                "mae_subgrupo": "Média do subgrupo",
                 "mae_sem_municipio": "Modelo sem município",
                 "mae_com_municipio": "Modelo com município",
-                "mae_hgbr": "HistGradientBoosting",
+                "mae_hgbr": "HGBR",
+                "mae_hgbr_poisson": "HGBR (Poisson)",
             }
             linha_modelos["Modelo"] = linha_modelos["Modelo"].map(nomes_modelos)
             linha_modelos["Grupo"] = (
@@ -738,13 +839,16 @@ with aba_previsao_grupos:
                     "internacoes": "Internações",
                     "mediana_observada": "Mediana observada (dias)",
                     "p90_observado": "P90 observado (dias)",
-                    "mae_baseline": "MAE da média (dias)",
+                    "mae_baseline": "MAE da média global (dias)",
+                    "mae_subgrupo": "MAE da média do subgrupo (dias)",
                     "mae_sem_municipio": "MAE modelo sem município (dias)",
                     "mae_com_municipio": "MAE modelo com município (dias)",
                     "mae_hgbr": "MAE HistGradientBoosting (dias)",
+                    "mae_hgbr_poisson": "MAE HGBR Poisson (dias)",
                     "ganho_mae_sem_municipio": "Redução do erro sem município (dias)",
                     "ganho_mae_com_municipio": "Redução do erro com município (dias)",
                     "ganho_mae_hgbr": "Redução do erro HistGradientBoosting (dias)",
+                    "ganho_hgbr_sobre_subgrupo": "Ganho do HGBR sobre média do subgrupo (dias)",
                 }
             )
             st.dataframe(
@@ -753,12 +857,11 @@ with aba_previsao_grupos:
                 use_container_width=True,
             )
             st.caption(
-                "Redução positiva significa que o modelo teve MAE menor que a previsão pela média; "
+                "Redução positiva significa que o modelo teve MAE menor que a referência indicada; "
                 "valor negativo significa que errou mais. Os grupos têm pelo menos 30 internações. "
-                "O HistGradientBoosting usa as variáveis do modelo original (idade, faixa etária, "
-                "estação, grupo CID e tipo de atendimento); os modelos Random Forest também incluem "
-                "sexo e, na versão indicada, município. A comparação é entre essas versões completas, "
-                "com previsões para 2025, e não prova causalidade."
+                "A média do subgrupo é a referência mais justa, pois aprende a média por doença, faixa "
+                "etária e tipo de atendimento apenas no treino. O HGBR usa idade e essas variáveis "
+                "administrativas; o HGBR Poisson altera a função de perda. Resultados não provam causalidade."
             )
 
 with aba_metodo:
